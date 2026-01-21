@@ -1,0 +1,149 @@
+---
+# Task 1.2: API Gateway with Rate Limiting
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-gateway-config
+  namespace: reactive-order-system
+data:
+  application.yml: |
+    spring:
+      application:
+        name: api-gateway
+      cloud:
+        gateway:
+          default-filters:
+          - name: RequestRateLimiter
+            args:
+              redis-rate-limiter.replenishRate: 100
+              redis-rate-limiter.burstCapacity: 200
+              key-resolver: "#{@userKeyResolver}"
+          - name: CircuitBreaker
+            args:
+              name: orderServiceCircuitBreaker
+              fallbackUri: forward:/fallback/order-service
+          routes:
+          - id: order-service
+            uri: http://order-service:8080
+            predicates:
+            - Path=/api/v1/orders/**
+            filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 50
+                redis-rate-limiter.burstCapacity: 100
+            - StripPrefix=2
+          - id: payment-service
+            uri: http://payment-service:8081
+            predicates:
+            - Path=/api/v1/payments/**
+            filters:
+            - StripPrefix=2
+      redis:
+        host: redis-service
+        port: 6379
+    resilience4j:
+      circuitbreaker:
+        instances:
+          orderServiceCircuitBreaker:
+            slidingWindowSize: 10
+            failureRateThreshold: 50
+            waitDurationInOpenState: 10s
+            permittedNumberOfCallsInHalfOpenState: 3
+            automaticTransitionFromOpenToHalfOpenEnabled: true
+    management:
+      endpoints:
+        web:
+          exposure:
+            include: metrics,health,prometheus
+      metrics:
+        export:
+          prometheus:
+            enabled: true
+      health:
+        livenessState:
+          enabled: true
+        readinessState:
+          enabled: true
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: reactive-order-system
+  labels:
+    app: api-gateway
+    version: v1
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: api-gateway
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+        version: v1
+    spec:
+      serviceAccountName: api-gateway
+      containers:
+      - name: api-gateway
+        image: api-gateway:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: metrics
+          containerPort: 9090
+        env:
+        - name: SPRING_CONFIG_LOCATION
+          value: "file:/etc/config/application.yml"
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: JAVA_OPTS
+          value: "-Xms256m -Xmx512m -XX:+UseG1GC"
+        volumeMounts:
+        - name: config
+          mountPath: /etc/config
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+      volumes:
+      - name: config
+        configMap:
+          name: api-gateway-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  namespace: reactive-order-system
+  labels:
+    app: api-gateway
+spec:
+  type: LoadBalancer
+  selector:
+    app: api-gateway
+  ports:
+  - name: http
+    port: 80
+    targetPort: 8080
+    protocol: TCP
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api-gateway
+  namespace: reactive-order-system

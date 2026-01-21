@@ -1,0 +1,458 @@
+---
+# Task 6.1: Saga Coordinator Service for Distributed Transactions
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: saga-coordinator-config
+  namespace: reactive-order-system
+data:
+  application.yml: |
+    spring:
+      application:
+        name: saga-coordinator
+      kafka:
+        bootstrap-servers: kafka-service:9092
+        producer:
+          value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+        consumer:
+          value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      datasource:
+        url: jdbc:postgresql://postgres-service:5432/orders_db
+        username: orders_user
+        password: orders_password
+        hikari:
+          maximum-pool-size: 10
+    saga:
+      order-service-url: http://order-service:8080
+      payment-service-url: http://payment-service:8081
+      inventory-service-url: http://inventory-service:8082
+      shipping-service-url: http://shipping-service:8083
+      saga-timeout-seconds: 300
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: saga-coordinator
+  namespace: reactive-order-system
+  labels:
+    app: saga-coordinator
+    version: v1
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: saga-coordinator
+  template:
+    metadata:
+      labels:
+        app: saga-coordinator
+        version: v1
+    spec:
+      serviceAccountName: saga-coordinator
+      containers:
+      - name: saga-coordinator
+        image: saga-coordinator:latest
+        imagePullPolicy: Never
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: metrics
+          containerPort: 9090
+        env:
+        - name: SPRING_CONFIG_LOCATION
+          value: "file:/etc/config/application.yml"
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: JAVA_OPTS
+          value: "-Xms256m -Xmx512m -XX:+UseG1GC"
+        volumeMounts:
+        - name: config
+          mountPath: /etc/config
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: http
+          initialDelaySeconds: 15
+          periodSeconds: 5
+          failureThreshold: 2
+      volumes:
+      - name: config
+        configMap:
+          name: saga-coordinator-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: saga-coordinator
+  namespace: reactive-order-system
+  labels:
+    app: saga-coordinator
+spec:
+  type: ClusterIP
+  selector:
+    app: saga-coordinator
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  - name: metrics
+    port: 9090
+    targetPort: 9090
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: saga-coordinator
+  namespace: reactive-order-system
+
+---
+# Task 6.1: Payment Service
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-service-config
+  namespace: reactive-order-system
+data:
+  application.yml: |
+    spring:
+      application:
+        name: payment-service
+      webflux:
+        base-path: /api/v1
+      kafka:
+        bootstrap-servers: kafka-service:9092
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-service
+  namespace: reactive-order-system
+  labels:
+    app: payment-service
+    version: v1
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: payment-service
+  template:
+    metadata:
+      labels:
+        app: payment-service
+        version: v1
+    spec:
+      serviceAccountName: payment-service
+      containers:
+      - name: payment-service
+        image: payment-service:latest
+        imagePullPolicy: Never
+        ports:
+        - name: http
+          containerPort: 8081
+        - name: metrics
+          containerPort: 9090
+        env:
+        - name: SPRING_CONFIG_LOCATION
+          value: "file:/etc/config/application.yml"
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: JAVA_OPTS
+          value: "-Xms256m -Xmx512m -XX:+UseG1GC"
+        volumeMounts:
+        - name: config
+          mountPath: /etc/config
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: http
+          initialDelaySeconds: 15
+          periodSeconds: 5
+      volumes:
+      - name: config
+        configMap:
+          name: payment-service-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: payment-service
+  namespace: reactive-order-system
+  labels:
+    app: payment-service
+spec:
+  type: ClusterIP
+  selector:
+    app: payment-service
+  ports:
+  - name: http
+    port: 8081
+    targetPort: 8081
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: payment-service
+  namespace: reactive-order-system
+
+---
+# Task 6.1: Inventory Service
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inventory-service-config
+  namespace: reactive-order-system
+data:
+  application.yml: |
+    spring:
+      application:
+        name: inventory-service
+      webflux:
+        base-path: /api/v1
+      kafka:
+        bootstrap-servers: kafka-service:9092
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inventory-service
+  namespace: reactive-order-system
+  labels:
+    app: inventory-service
+    version: v1
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: inventory-service
+  template:
+    metadata:
+      labels:
+        app: inventory-service
+        version: v1
+    spec:
+      serviceAccountName: inventory-service
+      containers:
+      - name: inventory-service
+        image: inventory-service:latest
+        imagePullPolicy: Never
+        ports:
+        - name: http
+          containerPort: 8082
+        - name: metrics
+          containerPort: 9090
+        env:
+        - name: SPRING_CONFIG_LOCATION
+          value: "file:/etc/config/application.yml"
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: JAVA_OPTS
+          value: "-Xms256m -Xmx512m -XX:+UseG1GC"
+        volumeMounts:
+        - name: config
+          mountPath: /etc/config
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: http
+          initialDelaySeconds: 15
+          periodSeconds: 5
+      volumes:
+      - name: config
+        configMap:
+          name: inventory-service-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inventory-service
+  namespace: reactive-order-system
+  labels:
+    app: inventory-service
+spec:
+  type: ClusterIP
+  selector:
+    app: inventory-service
+  ports:
+  - name: http
+    port: 8082
+    targetPort: 8082
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inventory-service
+  namespace: reactive-order-system
+
+---
+# Task 6.1: Shipping Service
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shipping-service-config
+  namespace: reactive-order-system
+data:
+  application.yml: |
+    spring:
+      application:
+        name: shipping-service
+      webflux:
+        base-path: /api/v1
+      kafka:
+        bootstrap-servers: kafka-service:9092
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shipping-service
+  namespace: reactive-order-system
+  labels:
+    app: shipping-service
+    version: v1
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: shipping-service
+  template:
+    metadata:
+      labels:
+        app: shipping-service
+        version: v1
+    spec:
+      serviceAccountName: shipping-service
+      containers:
+      - name: shipping-service
+        image: shipping-service:latest
+        imagePullPolicy: Never
+        ports:
+        - name: http
+          containerPort: 8083
+        - name: metrics
+          containerPort: 9090
+        env:
+        - name: SPRING_CONFIG_LOCATION
+          value: "file:/etc/config/application.yml"
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: JAVA_OPTS
+          value: "-Xms256m -Xmx512m -XX:+UseG1GC"
+        volumeMounts:
+        - name: config
+          mountPath: /etc/config
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: http
+          initialDelaySeconds: 15
+          periodSeconds: 5
+      volumes:
+      - name: config
+        configMap:
+          name: shipping-service-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shipping-service
+  namespace: reactive-order-system
+  labels:
+    app: shipping-service
+spec:
+  type: ClusterIP
+  selector:
+    app: shipping-service
+  ports:
+  - name: http
+    port: 8083
+    targetPort: 8083
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: shipping-service
+  namespace: reactive-order-system

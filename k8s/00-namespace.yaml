@@ -1,0 +1,27 @@
+---
+# Global namespace for all reactive order processing services
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: reactive-order-system
+  labels:
+    name: reactive-order-system
+    version: v1
+
+---
+# Namespace for Istio Service Mesh
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: istio-system
+  labels:
+    name: istio-system
+
+---
+# Namespace for Monitoring Stack
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+  labels:
+    name: monitoring

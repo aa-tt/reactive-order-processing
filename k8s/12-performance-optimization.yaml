@@ -1,0 +1,353 @@
+---
+# Task 10.1 & 10.2: Performance Optimization
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: database-optimization-config
+  namespace: reactive-order-system
+data:
+  init-db.sql: |
+    -- Create indexes for order queries
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_customer_id ON orders(customer_id);
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_status ON orders(status);
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_created_at ON orders(created_at);
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_customer_created ON orders(customer_id, created_at DESC);
+    
+    -- Create BRIN index for time-series data
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_timestamp_brin ON orders USING BRIN (created_at);
+    
+    -- Create partial index for active orders
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_active_orders ON orders(id) WHERE status IN ('PENDING', 'CONFIRMED');
+    
+    -- Analyze tables to update statistics
+    ANALYZE orders;
+    ANALYZE order_items;
+    ANALYZE customers;
+    
+    -- Create materialized view for order analytics
+    CREATE MATERIALIZED VIEW IF NOT EXISTS order_analytics AS
+    SELECT 
+      DATE(created_at) as order_date,
+      COUNT(*) as total_orders,
+      SUM(total_amount) as total_revenue,
+      AVG(total_amount) as avg_order_value,
+      MAX(total_amount) as max_order_value
+    FROM orders
+    GROUP BY DATE(created_at);
+    
+    -- Create index on materialized view
+    CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_order_analytics_date ON order_analytics(order_date);
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: database-optimization-init
+  namespace: reactive-order-system
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      serviceAccountName: db-optimizer
+      containers:
+      - name: db-optimizer
+        image: postgres:15-alpine
+        env:
+        - name: PGHOST
+          value: postgres-service
+        - name: PGPORT
+          value: "5432"
+        - name: PGUSER
+          value: postgres
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: POSTGRES_PASSWORD
+        - name: PGDATABASE
+          value: orders_db
+        command:
+        - /bin/sh
+        - -c
+        - |
+          set -e
+          
+          # Wait for PostgreSQL to be ready
+          until pg_isready; do
+            echo "Waiting for PostgreSQL..."
+            sleep 2
+          done
+          
+          # Execute optimization script
+          psql -v ON_ERROR_STOP=1 < /scripts/init-db.sql
+          
+          echo "Database optimization complete"
+        volumeMounts:
+        - name: optimization-script
+          mountPath: /scripts
+      volumes:
+      - name: optimization-script
+        configMap:
+          name: database-optimization-config
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: db-optimizer
+  namespace: reactive-order-system
+
+---
+# Connection Pooling Configuration in Service Manifests
+# HikariCP configuration added to services
+
+---
+# Task 10.2: Backpressure Monitoring
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backpressure-monitor-config
+  namespace: reactive-order-system
+data:
+  application.yml: |
+    spring:
+      application:
+        name: backpressure-monitor
+      kafka:
+        bootstrap-servers: kafka-service:9092
+    
+    backpressure:
+      buffer-size: 1024
+      drop-strategy: DROP_LATEST
+      sample-rate: 0.1
+      window-size: 100
+      monitoring:
+        enabled: true
+        metrics-interval-ms: 5000
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backpressure-monitor
+  namespace: reactive-order-system
+  labels:
+    app: backpressure-monitor
+    version: v1
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: backpressure-monitor
+  template:
+    metadata:
+      labels:
+        app: backpressure-monitor
+        version: v1
+    spec:
+      serviceAccountName: backpressure-monitor
+      containers:
+      - name: backpressure-monitor
+        image: backpressure-monitor:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: metrics
+          containerPort: 9090
+        env:
+        - name: SPRING_CONFIG_LOCATION
+          value: "file:/etc/config/application.yml"
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: JAVA_OPTS
+          value: "-Xms256m -Xmx512m -XX:+UseG1GC"
+        volumeMounts:
+        - name: config
+          mountPath: /etc/config
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: http
+          initialDelaySeconds: 15
+          periodSeconds: 5
+      volumes:
+      - name: config
+        configMap:
+          name: backpressure-monitor-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backpressure-monitor
+  namespace: reactive-order-system
+  labels:
+    app: backpressure-monitor
+spec:
+  type: ClusterIP
+  selector:
+    app: backpressure-monitor
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  - name: metrics
+    port: 9090
+    targetPort: 9090
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: backpressure-monitor
+  namespace: reactive-order-system
+
+---
+# StatefulSet for Elasticsearch (Task 2.2 CDC sink)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: elasticsearch-config
+  namespace: reactive-order-system
+data:
+  elasticsearch.yml: |
+    cluster.name: reactive-order-cluster
+    discovery.type: single-node
+    xpack.security.enabled: false
+    xpack.watcher.enabled: false
+    http.cors.enabled: true
+    http.cors.allow-origin: "*"
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: elasticsearch
+  namespace: reactive-order-system
+  labels:
+    app: elasticsearch
+spec:
+  serviceName: elasticsearch-service
+  replicas: 1
+  selector:
+    matchLabels:
+      app: elasticsearch
+  template:
+    metadata:
+      labels:
+        app: elasticsearch
+    spec:
+      serviceAccountName: elasticsearch
+      containers:
+      - name: elasticsearch
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+        ports:
+        - name: http
+          containerPort: 9200
+        - name: transport
+          containerPort: 9300
+        env:
+        - name: discovery.type
+          value: single-node
+        - name: ES_JAVA_OPTS
+          value: "-Xms512m -Xmx512m"
+        - name: xpack.security.enabled
+          value: "false"
+        volumeMounts:
+        - name: elasticsearch-data
+          mountPath: /usr/share/elasticsearch/data
+        - name: elasticsearch-config
+          mountPath: /usr/share/elasticsearch/config/elasticsearch.yml
+          subPath: elasticsearch.yml
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: elasticsearch-config
+        configMap:
+          name: elasticsearch-config
+  volumeClaimTemplates:
+  - metadata:
+      name: elasticsearch-data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 20Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch-service
+  namespace: reactive-order-system
+  labels:
+    app: elasticsearch
+spec:
+  clusterIP: None
+  selector:
+    app: elasticsearch
+  ports:
+  - name: http
+    port: 9200
+    targetPort: 9200
+  - name: transport
+    port: 9300
+    targetPort: 9300
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch
+  namespace: reactive-order-system
+  labels:
+    app: elasticsearch
+spec:
+  type: ClusterIP
+  selector:
+    app: elasticsearch
+  ports:
+  - name: http
+    port: 9200
+    targetPort: 9200
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: elasticsearch
+  namespace: reactive-order-system

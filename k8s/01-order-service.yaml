@@ -1,0 +1,187 @@
+---
+# Task 1.1 & 1.2: Order Service with PostgreSQL
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-service-config
+  namespace: reactive-order-system
+data:
+  application.yml: |
+    spring:
+      application:
+        name: order-service
+      webflux:
+        base-path: /api/v1
+      r2dbc:
+        url: r2dbc:postgresql://postgres-service:5432/orders_db
+        username: orders_user
+        password: orders_password
+        pool:
+          initial-size: 10
+          max-size: 20
+          validation-query: SELECT 1
+      kafka:
+        bootstrap-servers: kafka-service:9092
+        producer:
+          value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+        consumer:
+          value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      jpa:
+        hibernate:
+          ddl-auto: validate
+    management:
+      endpoints:
+        web:
+          exposure:
+            include: metrics,health,prometheus
+      metrics:
+        export:
+          prometheus:
+            enabled: true
+      health:
+        livenessState:
+          enabled: true
+        readinessState:
+          enabled: true
+        r2dbc:
+          enabled: false
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  namespace: reactive-order-system
+  labels:
+    app: order-service
+    version: v1
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: order-service
+  template:
+    metadata:
+      labels:
+        app: order-service
+        version: v1
+    spec:
+      serviceAccountName: order-service
+      containers:
+      - name: order-service
+        image: order-service:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: metrics
+          containerPort: 9090
+        env:
+        - name: SPRING_CONFIG_LOCATION
+          value: "file:/etc/config/application.yml"
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: JAVA_OPTS
+          value: "-Xms256m -Xmx512m -XX:+UseG1GC"
+        volumeMounts:
+        - name: config
+          mountPath: /etc/config
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-c", "sleep 15"]
+      volumes:
+      - name: config
+        configMap:
+          name: order-service-config
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - order-service
+              topologyKey: kubernetes.io/hostname
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-service
+  namespace: reactive-order-system
+  labels:
+    app: order-service
+spec:
+  type: ClusterIP
+  selector:
+    app: order-service
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+    protocol: TCP
+  - name: metrics
+    port: 9090
+    targetPort: 9090
+    protocol: TCP
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: order-service-pdb
+  namespace: reactive-order-system
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: order-service
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: order-service
+  namespace: reactive-order-system
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: order-service
+  namespace: reactive-order-system
+rules:
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["get", "watch", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: order-service
+  namespace: reactive-order-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: order-service
+subjects:
+- kind: ServiceAccount
+  name: order-service
+  namespace: reactive-order-system

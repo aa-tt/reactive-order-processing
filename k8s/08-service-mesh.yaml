@@ -1,0 +1,281 @@
+---
+# Task 5.1: Istio Service Mesh Installation
+# Note: Install Istio first with: istioctl install --set profile=demo -y
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: istio-system
+  labels:
+    istio-injection: enabled
+
+---
+# Enable sidecar injection for reactive-order-system namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: reactive-order-system
+  labels:
+    istio-injection: enabled
+
+---
+# Task 5.1: VirtualService for Order Service with Traffic Policies
+apiVersion: networking.istio.io/v1beta1
+kind: VirtualService
+metadata:
+  name: order-service-vs
+  namespace: reactive-order-system
+spec:
+  hosts:
+  - order-service
+  http:
+  - match:
+    - uri:
+        prefix: "/api/v1/orders/premium"
+    route:
+    - destination:
+        host: order-service
+        port:
+          number: 8080
+        subset: v1
+      weight: 100
+    timeout: 30s
+    retries:
+      attempts: 3
+      perTryTimeout: 10s
+  - match:
+    - uri:
+        prefix: "/api/v1/orders"
+    route:
+    - destination:
+        host: order-service
+        port:
+          number: 8080
+        subset: v1
+      weight: 90
+    - destination:
+        host: order-service
+        port:
+          number: 8080
+        subset: v2
+      weight: 10
+    timeout: 30s
+    retries:
+      attempts: 3
+      perTryTimeout: 10s
+
+---
+apiVersion: networking.istio.io/v1beta1
+kind: DestinationRule
+metadata:
+  name: order-service-dr
+  namespace: reactive-order-system
+spec:
+  host: order-service
+  trafficPolicy:
+    connectionPool:
+      tcp:
+        maxConnections: 100
+      http:
+        http1MaxPendingRequests: 100
+        maxRequestsPerConnection: 2
+    loadBalancer:
+      simple: LEAST_REQUEST
+    outlierDetection:
+      consecutiveErrors: 5
+      interval: 30s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50
+      minRequestVolume: 5
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+  - name: v2
+    labels:
+      version: v2
+
+---
+# Task 5.1: RequestAuthentication for JWT Validation
+apiVersion: security.istio.io/v1beta1
+kind: RequestAuthentication
+metadata:
+  name: jwt-auth
+  namespace: reactive-order-system
+spec:
+  jwtRules:
+  - issuer: "https://auth.example.com"
+    jwksUri: "https://auth.example.com/.well-known/jwks.json"
+    audiences:
+    - "reactive-order-system"
+
+---
+# Task 5.1: AuthorizationPolicy for Service-to-Service mTLS
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: order-service-policy
+  namespace: reactive-order-system
+spec:
+  rules:
+  - from:
+    - source:
+        principals:
+        - "cluster.local/ns/reactive-order-system/sa/api-gateway"
+        - "cluster.local/ns/reactive-order-system/sa/stream-processor"
+    to:
+    - operation:
+        methods: ["GET", "POST", "PUT", "DELETE"]
+        paths:
+        - "/api/v1/orders*"
+
+---
+# Task 5.1: PeerAuthentication for mTLS
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: reactive-order-system
+spec:
+  mtls:
+    mode: STRICT
+
+---
+# Task 5.1: Telemetry for Distributed Tracing
+apiVersion: telemetry.istio.io/v1alpha1
+kind: Telemetry
+metadata:
+  name: tracing-config
+  namespace: reactive-order-system
+spec:
+  tracing:
+  - providers:
+    - name: jaeger
+    randomSamplingPercentage: 100
+    useRequestIdForTraceSampling: true
+
+---
+# Task 5.1: ServiceEntry for External Services
+apiVersion: networking.istio.io/v1beta1
+kind: ServiceEntry
+metadata:
+  name: external-payment-service
+  namespace: reactive-order-system
+spec:
+  hosts:
+  - payment-api.external.com
+  ports:
+  - number: 443
+    name: https
+    protocol: HTTPS
+  location: MESH_EXTERNAL
+  resolution: DNS
+
+---
+# Jaeger for Distributed Tracing
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jaeger-config
+  namespace: istio-system
+data:
+  sampling.json: |
+    {
+      "default_strategy": {
+        "type": "probabilistic",
+        "param": 1
+      }
+    }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  namespace: istio-system
+  labels:
+    app: jaeger
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jaeger
+  template:
+    metadata:
+      labels:
+        app: jaeger
+    spec:
+      containers:
+      - name: jaeger
+        image: jaegertracing/all-in-one:latest
+        ports:
+        - name: zipkin-thrift
+          containerPort: 6831
+          protocol: UDP
+        - name: zipkin-compact
+          containerPort: 6832
+          protocol: UDP
+        - name: zipkin-serve
+          containerPort: 5778
+        - name: jaeger-thrift
+          containerPort: 6832
+        - name: jaeger-serve
+          containerPort: 16686
+        env:
+        - name: COLLECTOR_ZIPKIN_HTTP_PORT
+          value: "9411"
+        - name: MEMORY_MAX_TRACES
+          value: "10000"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 16686
+          initialDelaySeconds: 5
+          periodSeconds: 15
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 16686
+          initialDelaySeconds: 1
+          periodSeconds: 10
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  namespace: istio-system
+  labels:
+    app: jaeger
+spec:
+  type: LoadBalancer
+  selector:
+    app: jaeger
+  ports:
+  - name: zipkin-thrift
+    port: 6831
+    targetPort: 6831
+    protocol: UDP
+  - name: zipkin-compact
+    port: 6832
+    targetPort: 6832
+    protocol: UDP
+  - name: jaeger-compact
+    port: 6831
+    targetPort: 6831
+    protocol: UDP
+  - name: jaeger-serve
+    port: 16686
+    targetPort: 16686
+  - name: zipkin-serve
+    port: 5778
+    targetPort: 5778
+  - name: zipkin-http
+    port: 9411
+    targetPort: 9411

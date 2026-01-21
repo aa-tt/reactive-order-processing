@@ -1,0 +1,505 @@
+---
+# Task 9.1: Zero-Trust Security - Certificate Management with SPIFFE/SPIRE
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: spire
+  labels:
+    name: spire
+
+---
+# SPIRE Server
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-server-config
+  namespace: spire
+data:
+  server.conf: |
+    server {
+      bind_address = "0.0.0.0"
+      bind_port = "8081"
+      trust_domain = "example.com"
+      data_dir = "/run/spire/data"
+      log_level = "DEBUG"
+      upstream_bundle_refresh_interval = "60s"
+    }
+    
+    plugins {
+      DataStore "sql" {
+        plugin_data {
+          database_type = "postgres"
+          connection_string = "postgresql://postgres:postgres_password@postgres-service:5432/spire_db?sslmode=disable"
+        }
+      }
+      
+      NodeAttestor "k8s_sat" {
+        plugin_data {
+          clusters = {
+            "kubernetes" = {
+              service_account_whitelist = ["spire:spire-agent"]
+            }
+          }
+        }
+      }
+      
+      KeyManager "disk" {
+        plugin_data {
+          keys_path = "/run/spire/data/keys.json"
+        }
+      }
+      
+      Notifier "k8s_bundle" {
+        plugin_data {
+          webhook_label = "spiffe.io/webhook"
+        }
+      }
+    }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spire-server
+  namespace: spire
+  labels:
+    app: spire-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: spire-server
+  template:
+    metadata:
+      labels:
+        app: spire-server
+    spec:
+      serviceAccountName: spire-server
+      containers:
+      - name: spire-server
+        image: ghcr.io/spiffe/spire-server:1.8.5
+        args: ["-config", "/etc/spire/server.conf"]
+        ports:
+        - name: server
+          containerPort: 8081
+        volumeMounts:
+        - name: spire-config
+          mountPath: /etc/spire
+        - name: spire-data
+          mountPath: /run/spire/data
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+      volumes:
+      - name: spire-config
+        configMap:
+          name: spire-server-config
+      - name: spire-data
+        emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spire-server
+  namespace: spire
+  labels:
+    app: spire-server
+spec:
+  type: ClusterIP
+  selector:
+    app: spire-server
+  ports:
+  - name: server
+    port: 8081
+    targetPort: 8081
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-server
+  namespace: spire
+
+---
+# SPIRE Agent DaemonSet
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spire-agent-config
+  namespace: spire
+data:
+  agent.conf: |
+    agent {
+      data_dir = "/run/spire"
+      log_level = "DEBUG"
+      server_address = "spire-server"
+      server_port = 8081
+      socket_path = "/run/spire/sockets/agent.sock"
+      trust_bundle_path = "/run/spire/bundle.crt"
+      trust_bundle_format = "pem"
+      trust_domain = "example.com"
+    }
+    
+    plugins {
+      NodeAttestor "k8s_sat" {
+        plugin_data {
+          cluster = "kubernetes"
+          agent_path = "/var/run/secrets/kubernetes.io/serviceaccount"
+        }
+      }
+      
+      WorkloadAttestor "k8s" {
+        plugin_data {
+          skip_kubelet_verification = true
+          kubelet_read_only_port = "10255"
+        }
+      }
+      
+      KeyManager "memory" {
+        plugin_data {
+        }
+      }
+    }
+
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: spire-agent
+  namespace: spire
+  labels:
+    app: spire-agent
+spec:
+  selector:
+    matchLabels:
+      app: spire-agent
+  template:
+    metadata:
+      labels:
+        app: spire-agent
+    spec:
+      serviceAccountName: spire-agent
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+      - name: spire-agent
+        image: ghcr.io/spiffe/spire-agent:1.8.5
+        args: ["-config", "/etc/spire/agent.conf"]
+        volumeMounts:
+        - name: spire-config
+          mountPath: /etc/spire
+        - name: spire-agent-socket
+          mountPath: /run/spire/sockets
+        - name: spire-token
+          mountPath: /var/run/secrets/tokens
+        - name: kubelet-root
+          mountPath: /var/lib/kubelet
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+      volumes:
+      - name: spire-config
+        configMap:
+          name: spire-agent-config
+      - name: spire-agent-socket
+        hostPath:
+          path: /run/spire/sockets
+          type: DirectoryOrCreate
+      - name: spire-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: spire-agent
+              expirationSeconds: 600
+      - name: kubelet-root
+        hostPath:
+          path: /var/lib/kubelet
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spire-agent
+  namespace: spire
+
+---
+# Task 9.1: Open Policy Agent (OPA) for Authorization
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opa-config
+  namespace: reactive-order-system
+data:
+  policy.rego: |
+    package kubernetes.authz
+    
+    default allow = false
+    
+    allow {
+        input.request.verb == "get"
+        input.request.resource == "orders"
+    }
+    
+    allow {
+        input.request.verb == "create"
+        input.request.resource == "orders"
+        input.user.groups[_] == "order-creators"
+    }
+    
+    allow {
+        input.request.verb == "update"
+        input.request.resource == "orders"
+        input.user.groups[_] == "order-managers"
+    }
+    
+    allow {
+        input.request.verb == "delete"
+        input.request.resource == "orders"
+        input.user.groups[_] == "administrators"
+    }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opa
+  namespace: reactive-order-system
+  labels:
+    app: opa
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: opa
+  template:
+    metadata:
+      labels:
+        app: opa
+    spec:
+      containers:
+      - name: opa
+        image: openpolicyagent/opa:latest
+        args:
+        - run
+        - --server
+        - --addr=0.0.0.0:8181
+        - --log-level=debug
+        ports:
+        - name: http
+          containerPort: 8181
+        volumeMounts:
+        - name: opa-policy
+          mountPath: /policies
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+        livenessProbe:
+          httpGet:
+            path: /health?bundle=true
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        readinessProbe:
+          httpGet:
+            path: /health?bundle=true
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: opa-policy
+        configMap:
+          name: opa-config
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opa
+  namespace: reactive-order-system
+  labels:
+    app: opa
+spec:
+  type: ClusterIP
+  selector:
+    app: opa
+  ports:
+  - name: http
+    port: 8181
+    targetPort: 8181
+
+---
+# Task 9.2: Rate Limiting at API Gateway Level
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rate-limit-policy
+  namespace: reactive-order-system
+data:
+  policy.yaml: |
+    # Global rate limit: 10000 requests per minute
+    global_rate_limit:
+      rate: 10000
+      window: 60s
+    
+    # Per-user rate limit: 1000 requests per minute
+    per_user_rate_limit:
+      rate: 1000
+      window: 60s
+    
+    # Premium user rate limit: 5000 requests per minute
+    premium_user_rate_limit:
+      rate: 5000
+      window: 60s
+    
+    # Sliding window algorithm configuration
+    algorithm: sliding_window
+    
+    # Geographic rate limiting
+    geo_limits:
+      default_rate: 100
+      window: 60s
+      countries:
+        high_risk:
+        - KP
+        - IR
+        rate_limit: 10
+
+---
+# Vault for Secret Management
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-config
+  namespace: reactive-order-system
+data:
+  vault.hcl: |
+    ui = true
+    
+    listener "tcp" {
+      address       = "0.0.0.0:8200"
+      tls_disable   = false
+      tls_cert_file = "/vault/config/tls.crt"
+      tls_key_file  = "/vault/config/tls.key"
+    }
+    
+    storage "file" {
+      path = "/vault/data"
+    }
+    
+    api_addr = "https://vault:8200"
+    cluster_addr = "https://vault:8201"
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vault
+  namespace: reactive-order-system
+  labels:
+    app: vault
+spec:
+  serviceName: vault-service
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vault
+  template:
+    metadata:
+      labels:
+        app: vault
+    spec:
+      serviceAccountName: vault
+      containers:
+      - name: vault
+        image: vault:loaded
+        imagePullPolicy: IfNotPresent
+        args:
+        - server
+        - -config=/vault/config/vault.hcl
+        ports:
+        - name: http
+          containerPort: 8200
+        - name: cluster
+          containerPort: 8201
+        env:
+        - name: VAULT_ADDR
+          value: "https://127.0.0.1:8200"
+        volumeMounts:
+        - name: vault-config
+          mountPath: /vault/config
+        - name: vault-data
+          mountPath: /vault/data
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "250m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /v1/sys/health?standbyok=true
+            port: http
+            scheme: HTTPS
+          initialDelaySeconds: 5
+          periodSeconds: 15
+        readinessProbe:
+          httpGet:
+            path: /v1/sys/health?standbycode=200&sealedcode=200&uninitcode=200
+            port: http
+            scheme: HTTPS
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: vault-config
+        configMap:
+          name: vault-config
+  volumeClaimTemplates:
+  - metadata:
+      name: vault-data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 5Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault-service
+  namespace: reactive-order-system
+  labels:
+    app: vault
+spec:
+  clusterIP: None
+  selector:
+    app: vault
+  ports:
+  - name: http
+    port: 8200
+    targetPort: 8200
+  - name: cluster
+    port: 8201
+    targetPort: 8201
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vault
+  namespace: reactive-order-system

@@ -1,0 +1,255 @@
+---
+# Task 2.1: Stream Processing Service with Kafka Streams
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: stream-processor-config
+  namespace: reactive-order-system
+data:
+  application.yml: |
+    spring:
+      application:
+        name: stream-processor
+      kafka:
+        bootstrap-servers: kafka-service:9092
+        streams:
+          application-id: stream-processor-app
+          state-dir: /var/lib/kafka-streams
+          replication-factor: 3
+          default:
+            key-serde: org.springframework.kafka.support.serializer.JsonSerde
+            value-serde: org.springframework.kafka.support.serializer.JsonSerde
+          properties:
+            num.stream.threads: 4
+            processing.guarantee: exactly_once_v2
+            default.timestamp.extractor: org.apache.kafka.streams.processor.TimestampExtractor
+            cache.max.bytes.buffering: 104857600
+            rocksdb.config.setter: org.springframework.kafka.support.state.RocksDbStateStoreConfigSetter
+    management:
+      endpoints:
+        web:
+          exposure:
+            include: metrics,health,prometheus
+      metrics:
+        export:
+          prometheus:
+            enabled: true
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stream-processor
+  namespace: reactive-order-system
+  labels:
+    app: stream-processor
+    version: v1
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: stream-processor
+  template:
+    metadata:
+      labels:
+        app: stream-processor
+        version: v1
+    spec:
+      serviceAccountName: stream-processor
+      containers:
+      - name: stream-processor
+        image: stream-processor:latest
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: metrics
+          containerPort: 9090
+        env:
+        - name: SPRING_CONFIG_LOCATION
+          value: "file:/etc/config/application.yml"
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: JAVA_OPTS
+          value: "-Xms512m -Xmx1g -XX:+UseG1GC"
+        volumeMounts:
+        - name: config
+          mountPath: /etc/config
+        - name: kafka-streams-state
+          mountPath: /var/lib/kafka-streams
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: http
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: http
+          initialDelaySeconds: 15
+          periodSeconds: 5
+          failureThreshold: 2
+      volumes:
+      - name: config
+        configMap:
+          name: stream-processor-config
+      - name: kafka-streams-state
+        emptyDir: {}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app
+                  operator: In
+                  values:
+                  - stream-processor
+              topologyKey: kubernetes.io/hostname
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: stream-processor
+  namespace: reactive-order-system
+  labels:
+    app: stream-processor
+spec:
+  type: ClusterIP
+  selector:
+    app: stream-processor
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  - name: metrics
+    port: 9090
+    targetPort: 9090
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: stream-processor
+  namespace: reactive-order-system
+
+---
+# Task 2.2: CDC Pipeline (Debezium + Kafka Connect)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-connect
+  namespace: reactive-order-system
+  labels:
+    app: kafka-connect
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: kafka-connect
+  template:
+    metadata:
+      labels:
+        app: kafka-connect
+    spec:
+      serviceAccountName: kafka-connect
+      containers:
+      - name: kafka-connect
+        image: confluentinc/cp-kafka-connect:7.5.0
+        ports:
+        - name: rest
+          containerPort: 8083
+        env:
+        - name: CONNECT_BOOTSTRAP_SERVERS
+          value: "kafka-service:9092"
+        - name: CONNECT_REST_ADVERTISED_HOST_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: CONNECT_REST_ADVERTISED_PORT
+          value: "8083"
+        - name: CONNECT_GROUP_ID
+          value: "kafka-connect-cluster"
+        - name: CONNECT_CONFIG_STORAGE_TOPIC
+          value: "__connect_config"
+        - name: CONNECT_OFFSET_STORAGE_TOPIC
+          value: "__connect_offset"
+        - name: CONNECT_STATUS_STORAGE_TOPIC
+          value: "__connect_status"
+        - name: CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR
+          value: "3"
+        - name: CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR
+          value: "3"
+        - name: CONNECT_STATUS_STORAGE_REPLICATION_FACTOR
+          value: "3"
+        - name: CONNECT_PLUGIN_PATH
+          value: "/usr/local/share/kafka/plugins"
+        - name: CONNECT_KEY_CONVERTER
+          value: "org.apache.kafka.connect.json.JsonConverter"
+        - name: CONNECT_VALUE_CONVERTER
+          value: "org.apache.kafka.connect.json.JsonConverter"
+        - name: CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE
+          value: "false"
+        - name: CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE
+          value: "false"
+        - name: KAFKA_HEAP_OPTS
+          value: "-Xms512m -Xmx1g"
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "500m"
+          limits:
+            memory: "1Gi"
+            cpu: "1000m"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: rest
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: rest
+          initialDelaySeconds: 15
+          periodSeconds: 5
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-connect
+  namespace: reactive-order-system
+  labels:
+    app: kafka-connect
+spec:
+  type: ClusterIP
+  selector:
+    app: kafka-connect
+  ports:
+  - name: rest
+    port: 8083
+    targetPort: 8083
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kafka-connect
+  namespace: reactive-order-system

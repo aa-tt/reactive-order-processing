@@ -1,0 +1,50 @@
+spring:
+  application:
+    name: api-gateway
+  cloud:
+    gateway:
+      default-filters:
+        # Redis-backed request rate limiting using user as key
+        - name: RequestRateLimiter
+          args:
+            redis-rate-limiter.replenishRate: 100
+            redis-rate-limiter.burstCapacity: 200
+            redis-rate-limiter.requestedTokens: 1
+            key-resolver: "#{@userKeyResolver}"
+      routes:
+        - id: order-service
+          uri: http://order-service:8080
+          predicates:
+            - Path=/api/orders/**
+          filters:
+            - RewritePath=/api/(?<segment>.*), /$\{segment}
+        - id: order-service-health
+          uri: http://order-service:8080
+          predicates:
+            - Path=/health/order-service
+          filters:
+            - RewritePath=/health/(?<service>.*), /api/$\{service}/health
+  redis:
+    host: ${REDIS_HOST:redis-0.redis-service}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+    cluster:
+      nodes: ${REDIS_NODES:redis-0.redis-service:6379,redis-1.redis-service:6379,redis-2.redis-service:6379}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+
+logging:
+  level:
+    root: INFO
+    com.reactive.gateway: DEBUG

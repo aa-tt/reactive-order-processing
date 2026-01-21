@@ -1,0 +1,88 @@
+---
+# Kind Cluster Configuration for Reactive Order Processing System
+# This configuration creates a multi-node cluster suitable for production-like testing
+
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: reactive-order-cluster
+
+# Node configuration
+nodes:
+# Control plane node with port mappings
+- role: control-plane
+  image: kindest/node:v1.27.0
+  kubeadmConfigPatches:
+  - |
+    kind: InitConfiguration
+    nodeRegistration:
+      kubeletExtraArgs:
+        node-labels: "ingress-ready=true"
+  extraPortMappings:
+  # HTTP
+  - containerPort: 80
+    hostPort: 80
+    protocol: TCP
+  # HTTPS
+  - containerPort: 443
+    hostPort: 443
+    protocol: TCP
+  # Grafana
+  - containerPort: 3000
+    hostPort: 3000
+    protocol: TCP
+  # Prometheus
+  - containerPort: 9090
+    hostPort: 9090
+    protocol: TCP
+  # Jaeger
+  - containerPort: 16686
+    hostPort: 16686
+    protocol: TCP
+  # Jaeger UDP (spans)
+  - containerPort: 6831
+    hostPort: 6831
+    protocol: UDP
+  # API Gateway
+  - containerPort: 8080
+    hostPort: 8080
+    protocol: TCP
+  # Vault
+  - containerPort: 8200
+    hostPort: 8200
+    protocol: TCP
+
+# Worker nodes for distributed workloads
+- role: worker
+  image: kindest/node:v1.27.0
+  
+- role: worker
+  image: kindest/node:v1.27.0
+  
+- role: worker
+  image: kindest/node:v1.27.0
+
+# Cluster configuration
+networking:
+  # Pod subnet
+  podSubnet: "10.244.0.0/16"
+  # Service subnet
+  serviceSubnet: "10.96.0.0/12"
+  # API server bind port
+  apiServerPort: 6443
+
+# Feature gates
+featureGates:
+  # Enable alpha features if needed
+  EphemeralContainers: true
+
+# containerdConfigPatches allows to patch the container runtime config
+containerdConfigPatches:
+- |-
+  [plugins."io.containerd.grpc.v1.cri"]
+    systemd_cgroup = true
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]
+    runtime_engine = ""
+    runtime_root = ""
+    runtime_type = "io.containerd.runc.v2"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+    BinPath = "/usr/bin/runc"

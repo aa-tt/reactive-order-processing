@@ -1,0 +1,46 @@
+spring:
+  application:
+    name: order-service
+  r2dbc:
+    url: r2dbc:postgresql://${DB_HOST:postgres}:${DB_PORT:5432}/${DB_NAME:orders_db}
+    username: ${DB_USER:orders_user}
+    password: ${DB_PASSWORD:orders_pass}
+    pool:
+      min-idle: 5
+      max-size: 20
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:kafka:9092}
+    producer:
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+    consumer:
+      bootstrap-servers: ${KAFKA_BOOTSTRAP:kafka:9092}
+      group-id: order-service
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+  redis:
+    host: ${REDIS_HOST:redis-cluster}
+    port: ${REDIS_PORT:6379}
+    cluster:
+      nodes: ${REDIS_NODES:redis-cluster-0:6379,redis-cluster-1:6379,redis-cluster-2:6379}
+
+server:
+  port: 8080
+  servlet:
+    context-path: /
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+
+logging:
+  level:
+    root: INFO
+    com.reactive.order: DEBUG

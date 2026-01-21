@@ -1,0 +1,235 @@
+---
+# Task 4.1: PySpark Batch Processing for Lambda Architecture
+# Task 4.2: Distributed Job Scheduler with CronJobs
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: batch-processor-config
+  namespace: reactive-order-system
+data:
+  batch_processor.py: "# PySpark batch processor code is in container image at /app/batch_processor.py"
+  scheduled_jobs.py: "# Scheduled jobs implementation is in container image at /app/scheduled_jobs.py"
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: batch-processor
+  namespace: reactive-order-system
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: batch-processor
+  namespace: reactive-order-system
+rules:
+- apiGroups: [""]
+  resources: ["configmaps", "secrets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: batch-processor
+  namespace: reactive-order-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: batch-processor
+subjects:
+- kind: ServiceAccount
+  name: batch-processor
+  namespace: reactive-order-system
+
+---
+# Task 4.2.1: Daily Order Aggregation - 2 AM UTC
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: daily-order-aggregation
+  namespace: reactive-order-system
+  labels:
+    app: batch-processor
+    task: daily-aggregation
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: batch-processor
+            task: daily-aggregation
+        spec:
+          serviceAccountName: batch-processor
+          restartPolicy: OnFailure
+          containers:
+          - name: batch-processor
+            image: batch-processor:latest
+            imagePullPolicy: IfNotPresent
+            command: ["python", "-u", "/app/batch_processor.py"]
+            env:
+            - name: POSTGRES_HOST
+              value: "postgres-service"
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_DB
+              value: "orders_db"
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: password
+            resources:
+              requests:
+                memory: "1Gi"
+                cpu: "500m"
+              limits:
+                memory: "2Gi"
+                cpu: "1000m"
+
+---
+# Task 4.2.2: Hourly Metrics Sync
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: hourly-metrics-sync
+  namespace: reactive-order-system
+  labels:
+    app: batch-processor
+    task: hourly-sync
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: batch-processor
+            task: hourly-sync
+        spec:
+          serviceAccountName: batch-processor
+          restartPolicy: OnFailure
+          containers:
+          - name: batch-processor
+            image: batch-processor:latest
+            imagePullPolicy: IfNotPresent
+            command: ["python", "-u", "/app/scheduled_jobs.py"]
+            env:
+            - name: JOB_TYPE
+              value: "hourly"
+            - name: POSTGRES_HOST
+              value: "postgres-service"
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_DB
+              value: "orders_db"
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: password
+            resources:
+              requests:
+                memory: "1Gi"
+                cpu: "250m"
+              limits:
+                memory: "2Gi"
+                cpu: "500m"
+
+---
+# Task 4.2.3: Weekly Data Cleanup - Sunday 3 AM UTC
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: weekly-data-cleanup
+  namespace: reactive-order-system
+  labels:
+    app: batch-processor
+    task: weekly-cleanup
+spec:
+  schedule: "0 3 * * 0"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app: batch-processor
+            task: weekly-cleanup
+        spec:
+          serviceAccountName: batch-processor
+          restartPolicy: OnFailure
+          containers:
+          - name: batch-processor
+            image: batch-processor:latest
+            imagePullPolicy: IfNotPresent
+            command: ["python", "-u", "/app/scheduled_jobs.py"]
+            env:
+            - name: JOB_TYPE
+              value: "weekly"
+            - name: POSTGRES_HOST
+              value: "postgres-service"
+            - name: POSTGRES_PORT
+              value: "5432"
+            - name: POSTGRES_DB
+              value: "orders_db"
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: password
+            resources:
+              requests:
+                memory: "1Gi"
+                cpu: "250m"
+              limits:
+                memory: "2Gi"
+                cpu: "500m"
+
+---
+# Service for batch processor monitoring
+apiVersion: v1
+kind: Service
+metadata:
+  name: batch-processor
+  namespace: reactive-order-system
+  labels:
+    app: batch-processor
+spec:
+  type: ClusterIP
+  selector:
+    app: batch-processor
+  ports:
+  - name: metrics
+    port: 9090
+    targetPort: 9090
+    protocol: TCP
